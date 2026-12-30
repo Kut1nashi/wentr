@@ -63,6 +63,30 @@ var (
 	procCancelIoEx           = kernel32.NewProc("CancelIoEx")
 )
 
+// readDirectoryChangesFn allows unit tests to simulate initial or runtime
+// ReadDirectoryChangesW failures deterministically.
+var readDirectoryChangesFn = func(
+	h syscall.Handle,
+	buf *byte,
+	bufLen uint32,
+	watchSubtree uint32,
+	notifyFilter uint32,
+	bytesReturned *uint32,
+	ov *syscall.Overlapped,
+) (uintptr, error) {
+	r1, _, callErr := procReadDirectoryChanges.Call(
+		uintptr(h),
+		uintptr(unsafe.Pointer(buf)),
+		uintptr(bufLen),
+		uintptr(watchSubtree),
+		uintptr(notifyFilter),
+		uintptr(unsafe.Pointer(bytesReturned)),
+		uintptr(unsafe.Pointer(ov)),
+		0,
+	)
+	return r1, callErr
+}
+
 type dirWatch struct {
 	group    *stdin.DirGroup
 	handle   syscall.Handle
@@ -136,15 +160,22 @@ func newWin32Watcher(wl *stdin.WatchList, opts Options) (*win32Watcher, error) {
 		w.dirs = append(w.dirs, dw)
 	}
 
-	readyChs := make([]chan struct{}, len(w.dirs))
+	readyChs := make([]chan error, len(w.dirs))
 	for i, dw := range w.dirs {
-		ready := make(chan struct{})
+		ready := make(chan error, 1)
 		readyChs[i] = ready
 		w.wg.Add(1)
 		go w.watchLoop(dw, ready)
 	}
+	var firstErr error
 	for _, ready := range readyChs {
-		<-ready
+		if err := <-ready; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		_ = w.Close()
+		return nil, firstErr
 	}
 	return w, nil
 }
@@ -189,11 +220,16 @@ func (w *win32Watcher) Close() error {
 	return nil
 }
 
-func (w *win32Watcher) watchLoop(dw *dirWatch, ready chan struct{}) {
+func (w *win32Watcher) watchLoop(dw *dirWatch, ready chan error) {
 	defer w.wg.Done()
 	var readyOnce sync.Once
-	signalReady := func() { readyOnce.Do(func() { close(ready) }) }
-	defer signalReady()
+	signalReady := func(err error) {
+		readyOnce.Do(func() {
+			ready <- err
+			close(ready)
+		})
+	}
+	defer signalReady(fmt.Errorf("watcher stopped before subscribing %q", dw.group.Dir))
 
 	const notifyFilter = winNotifyChangeFileName |
 		winNotifyChangeDirName |
@@ -202,6 +238,7 @@ func (w *win32Watcher) watchLoop(dw *dirWatch, ready chan struct{}) {
 		winNotifyChangeLastWrite
 
 	handles := [2]syscall.Handle{dw.ioEvent, w.stopEvent}
+	firstSub := true
 
 	for {
 		select {
@@ -214,23 +251,30 @@ func (w *win32Watcher) watchLoop(dw *dirWatch, ready chan struct{}) {
 		dw.ov = syscall.Overlapped{HEvent: dw.ioEvent}
 
 		var bytesReturned uint32
-		r1, _, callErr := procReadDirectoryChanges.Call(
-			uintptr(dw.handle),
-			uintptr(unsafe.Pointer(&dw.buf[0])),
-			uintptr(len(dw.buf)),
+		r1, callErr := readDirectoryChangesFn(
+			dw.handle,
+			&dw.buf[0],
+			uint32(len(dw.buf)),
 			0, // bWatchSubtree = FALSE (exact parent directory only)
 			notifyFilter,
-			uintptr(unsafe.Pointer(&bytesReturned)),
-			uintptr(unsafe.Pointer(&dw.ov)),
-			0,
+			&bytesReturned,
+			&dw.ov,
 		)
-		signalReady()
 		if r1 == 0 && callErr != winErrorIOPending {
+			subErr := fmt.Errorf("ReadDirectoryChangesW(%s): %w", dw.group.Dir, callErr)
+			if firstSub {
+				signalReady(subErr)
+				return
+			}
 			if callErr == winErrorOperationAborted {
 				return
 			}
-			w.emitError(fmt.Errorf("ReadDirectoryChangesW(%s): %w", dw.group.Dir, callErr))
+			w.emitError(subErr)
 			return
+		}
+		if firstSub {
+			firstSub = false
+			signalReady(nil)
 		}
 
 		waitRes, _, waitErr := procWaitForMultipleObjs.Call(

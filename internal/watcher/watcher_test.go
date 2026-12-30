@@ -1,9 +1,12 @@
 package watcher
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,5 +255,73 @@ func TestPollWatcher_ModifyAndDirAdd(t *testing.T) {
 	ev2 := waitForEvent(t, w, 2*time.Second)
 	if ev2.Kind != EventDirAdded {
 		t.Fatalf("expected EventDirAdded, got %v", ev2.Kind)
+	}
+}
+
+func TestWin32Watcher_InitialSubscribeFailurePropagatesAndCleansUp(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	fileA := filepath.Join(dirA, "a.txt")
+	fileB := filepath.Join(dirB, "b.txt")
+	if err := os.WriteFile(fileA, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wl, err := stdin.Parse(strings.NewReader(fileA+"\n"+fileB+"\n"), stdin.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wl.DirGroups) != 2 {
+		t.Fatalf("expected 2 dir groups, got %d", len(wl.DirGroups))
+	}
+
+	origFn := readDirectoryChangesFn
+	t.Cleanup(func() { readDirectoryChangesFn = origFn })
+
+	const injectedErr = syscall.Errno(5) // ERROR_ACCESS_DENIED
+	var callCount atomic.Int32
+	readDirectoryChangesFn = func(
+		h syscall.Handle,
+		buf *byte,
+		bufLen uint32,
+		watchSubtree uint32,
+		notifyFilter uint32,
+		bytesReturned *uint32,
+		ov *syscall.Overlapped,
+	) (uintptr, error) {
+		if callCount.Add(1) == 2 {
+			// Simulate the second directory failing its initial ReadDirectoryChangesW call.
+			return 0, injectedErr
+		}
+		return origFn(h, buf, bufLen, watchSubtree, notifyFilter, bytesReturned, ov)
+	}
+
+	w, err := New(wl, Options{Debounce: 50 * time.Millisecond})
+	if err == nil {
+		_ = w.Close()
+		t.Fatal("expected error when initial ReadDirectoryChangesW fails on one directory, got nil")
+	}
+	if w != nil {
+		t.Fatalf("expected nil watcher on initial subscribe failure, got %v", w)
+	}
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("expected wrapped errno %v, got %v", injectedErr, err)
+	}
+	if !strings.Contains(err.Error(), "ReadDirectoryChangesW(") {
+		t.Fatalf("expected ReadDirectoryChangesW context in error, got %v", err)
+	}
+
+	// Restore real Win32 call and confirm both directories remain watchable cleanly.
+	readDirectoryChangesFn = origFn
+	w2, err := New(wl, Options{Debounce: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("expected subsequent watcher creation to succeed after teardown: %v", err)
+	}
+	defer w2.Close()
+	if w2.DirHandleCount() != 2 {
+		t.Fatalf("expected 2 dir handles, got %d", w2.DirHandleCount())
 	}
 }

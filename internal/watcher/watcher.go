@@ -60,9 +60,17 @@ func New(wl *stdin.WatchList, opts Options) (Watcher, error) {
 		opts.Debounce = 80 * time.Millisecond
 	}
 	if opts.Poll > 0 {
-		return newPollWatcher(wl, opts)
+		w, err := newPollWatcher(wl, opts)
+		if err != nil {
+			return nil, err
+		}
+		return w, nil
 	}
-	return newWin32Watcher(wl, opts)
+	w, err := newWin32Watcher(wl, opts)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // debouncer coalesces bursts of EventModified notifications into a single

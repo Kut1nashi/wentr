@@ -9,7 +9,7 @@ import (
 )
 
 // Version is overridden at link time via -ldflags "-X github.com/Kut1nashi/wentr/internal/cli.Version=...".
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // Options holds parsed command-line configuration.
 type Options struct {

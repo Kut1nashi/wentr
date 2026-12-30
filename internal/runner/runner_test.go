@@ -1,12 +1,15 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -126,4 +129,170 @@ func TestRunner_JobObjectKillsGrandchildTree(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("grandchild PID %d is still alive after Job Object Stop()", grandchildPID)
+}
+
+func TestStopTimeout_DoesNotCloseHandleWhileWaiting(t *testing.T) {
+	origWait := waitForProcessFn
+	origExitCode := getExitCodeFn
+	origClose := closeHandleFn
+	origCtrlBreak := sendCtrlBreakFn
+	t.Cleanup(func() {
+		waitForProcessFn = origWait
+		getExitCodeFn = origExitCode
+		closeHandleFn = origClose
+		sendCtrlBreakFn = origCtrlBreak
+	})
+
+	const fakeHandle = syscall.Handle(0x12345)
+	waitEntered := make(chan struct{})
+	releaseWait := make(chan struct{})
+	var waitReturned atomic.Bool
+	var closeCount atomic.Int32
+	var closedBeforeWaitReturn atomic.Bool
+
+	waitForProcessFn = func(h syscall.Handle, timeoutMS uint32) uint32 {
+		close(waitEntered)
+		<-releaseWait
+		waitReturned.Store(true)
+		return waitObject0
+	}
+	getExitCodeFn = func(h syscall.Handle) (int, error) {
+		return 42, nil
+	}
+	closeHandleFn = func(h syscall.Handle) error {
+		if h == fakeHandle {
+			if !waitReturned.Load() {
+				closedBeforeWaitReturn.Store(true)
+			}
+			closeCount.Add(1)
+		}
+		return nil
+	}
+	sendCtrlBreakFn = func(pid uint32) error {
+		return errors.New("simulated no console")
+	}
+
+	job, err := newKillOnCloseJob()
+	if err != nil {
+		t.Fatalf("newKillOnCloseJob: %v", err)
+	}
+
+	p := &Process{
+		PID:             99999,
+		job:             job,
+		proc:            fakeHandle,
+		started:         time.Now(),
+		done:            make(chan ExitResult, 1),
+		stopWaitTimeout: 80 * time.Millisecond,
+	}
+	go p.waitLoop()
+	<-waitEntered
+
+	res := p.Stop(0)
+	if !errors.Is(res.Err, ErrStopTimeout) {
+		close(releaseWait)
+		t.Fatalf("expected ErrStopTimeout, got %v", res.Err)
+	}
+	if got := closeCount.Load(); got != 0 {
+		close(releaseWait)
+		t.Fatalf("process handle closed %d times while WaitForSingleObject was still blocked", got)
+	}
+
+	// Now unblock waitLoop and verify exclusive single close after wait returns.
+	close(releaseWait)
+	final := p.Wait()
+	if final.ExitCode != 42 {
+		t.Fatalf("expected final exit code 42, got %d", final.ExitCode)
+	}
+	if !final.Killed {
+		t.Fatal("expected final Killed=true")
+	}
+	if closedBeforeWaitReturn.Load() {
+		t.Fatal("process handle was closed before WaitForSingleObject returned")
+	}
+	if got := closeCount.Load(); got != 1 {
+		t.Fatalf("expected process handle closed exactly once, got %d", got)
+	}
+}
+
+func TestStopVsNaturalExit_NoDoubleClose(t *testing.T) {
+	origWait := waitForProcessFn
+	origExitCode := getExitCodeFn
+	origClose := closeHandleFn
+	origCtrlBreak := sendCtrlBreakFn
+	t.Cleanup(func() {
+		waitForProcessFn = origWait
+		getExitCodeFn = origExitCode
+		closeHandleFn = origClose
+		sendCtrlBreakFn = origCtrlBreak
+	})
+
+	sendCtrlBreakFn = func(pid uint32) error { return nil }
+	getExitCodeFn = func(h syscall.Handle) (int, error) { return 0, nil }
+
+	for iter := 0; iter < 50; iter++ {
+		fakeHandle := syscall.Handle(0x20000 + iter)
+		releaseWait := make(chan struct{})
+		var closeCount atomic.Int32
+		var waitReturned atomic.Bool
+		var closedEarly atomic.Bool
+
+		waitForProcessFn = func(h syscall.Handle, timeoutMS uint32) uint32 {
+			<-releaseWait
+			waitReturned.Store(true)
+			return waitObject0
+		}
+		closeHandleFn = func(h syscall.Handle) error {
+			if h == fakeHandle {
+				if !waitReturned.Load() {
+					closedEarly.Store(true)
+				}
+				closeCount.Add(1)
+			}
+			return nil
+		}
+
+		job, err := newKillOnCloseJob()
+		if err != nil {
+			t.Fatalf("iter %d: newKillOnCloseJob: %v", iter, err)
+		}
+
+		p := &Process{
+			PID:             uint32(10000 + iter),
+			job:             job,
+			proc:            fakeHandle,
+			started:         time.Now(),
+			done:            make(chan ExitResult, 1),
+			stopWaitTimeout: 500 * time.Millisecond,
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			p.waitLoop()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = p.Stop(0)
+		}()
+		go func() {
+			defer wg.Done()
+			close(releaseWait)
+		}()
+		wg.Wait()
+
+		// Calling terminate/close again after waitLoop finishes must be safe no-ops.
+		if err := job.terminate(1); !errors.Is(err, errJobClosed) {
+			t.Fatalf("iter %d: expected errJobClosed after close, got %v", iter, err)
+		}
+		job.close()
+
+		if closedEarly.Load() {
+			t.Fatalf("iter %d: process handle closed before WaitForSingleObject returned", iter)
+		}
+		if got := closeCount.Load(); got != 1 {
+			t.Fatalf("iter %d: expected process handle closed exactly once, got %d", iter, got)
+		}
+	}
 }

@@ -3,7 +3,9 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -70,7 +72,10 @@ type jobObjectExtendedLimitInformationStruct struct {
 	PeakJobMemoryUsed     uintptr
 }
 
+var errJobClosed = errors.New("job object is closed")
+
 type jobObject struct {
+	mu     sync.Mutex
 	handle syscall.Handle
 }
 
@@ -99,6 +104,14 @@ func newKillOnCloseJob() (*jobObject, error) {
 }
 
 func (j *jobObject) assign(proc syscall.Handle) error {
+	if j == nil {
+		return errJobClosed
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.handle == 0 {
+		return errJobClosed
+	}
 	ok, _, err := procAssignProcessToJobObject.Call(uintptr(j.handle), uintptr(proc))
 	if ok == 0 {
 		return fmt.Errorf("AssignProcessToJobObject: %w", err)
@@ -107,6 +120,14 @@ func (j *jobObject) assign(proc syscall.Handle) error {
 }
 
 func (j *jobObject) terminate(exitCode uint32) error {
+	if j == nil {
+		return errJobClosed
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.handle == 0 {
+		return errJobClosed
+	}
 	ok, _, err := procTerminateJobObject.Call(uintptr(j.handle), uintptr(exitCode))
 	if ok == 0 {
 		return fmt.Errorf("TerminateJobObject: %w", err)
@@ -115,9 +136,15 @@ func (j *jobObject) terminate(exitCode uint32) error {
 }
 
 func (j *jobObject) close() {
-	if j != nil && j.handle != 0 {
-		_ = syscall.CloseHandle(j.handle)
-		j.handle = 0
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	h := j.handle
+	j.handle = 0
+	j.mu.Unlock()
+	if h != 0 {
+		_ = syscall.CloseHandle(h)
 	}
 }
 

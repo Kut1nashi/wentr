@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,22 @@ import (
 	"sync"
 	"syscall"
 	"time"
+)
+
+// ErrStopTimeout is returned in ExitResult.Err when Stop sends
+// TerminateJobObject but the waiter goroutine has not yet observed process
+// exit within the stop wait window. The waiter goroutine retains exclusive
+// ownership of closing the process handle once WaitForSingleObject returns.
+var ErrStopTimeout = errors.New("process did not exit within stop timeout; cleanup incomplete")
+
+const defaultStopWaitTimeout = 3 * time.Second
+
+// Package-level hooks for deterministic lifecycle unit tests.
+var (
+	waitForProcessFn = waitForProcess
+	getExitCodeFn    = getExitCode
+	closeHandleFn    = syscall.CloseHandle
+	sendCtrlBreakFn  = sendCtrlBreak
 )
 
 // ShellMode controls how -s interprets the command string.
@@ -70,6 +87,8 @@ type Process struct {
 	mu     sync.Mutex
 	killed bool
 	closed bool
+
+	stopWaitTimeout time.Duration
 }
 
 // Start launches the configured command inside a fresh Windows Job Object with
@@ -171,19 +190,27 @@ func Start(cfg Config, changedPath string) (*Process, error) {
 }
 
 func (p *Process) waitLoop() {
-	waitForProcess(p.proc, winInfinite)
+	waitForProcessFn(p.proc, winInfinite)
 	dur := time.Since(p.started)
-	code, err := getExitCode(p.proc)
+	code, err := getExitCodeFn(p.proc)
 
+	// The waiter goroutine has exclusive ownership of closing p.proc strictly
+	// after WaitForSingleObject returns. job.close() is serialized with
+	// job.terminate() via jobObject's internal mutex.
 	p.mu.Lock()
 	killed := p.killed
-	if !p.closed {
-		p.closed = true
-		_ = syscall.CloseHandle(p.proc)
-		p.proc = 0
-		p.job.close()
-	}
+	procHandle := p.proc
+	p.proc = 0
+	p.closed = true
+	job := p.job
 	p.mu.Unlock()
+
+	if procHandle != 0 {
+		_ = closeHandleFn(procHandle)
+	}
+	if job != nil {
+		job.close()
+	}
 
 	p.done <- ExitResult{
 		ExitCode: code,
@@ -231,7 +258,7 @@ func (p *Process) Stop(grace time.Duration) ExitResult {
 	}
 
 	// Attempt graceful CTRL_BREAK_EVENT to the child's process group.
-	ctrlErr := sendCtrlBreak(p.PID)
+	ctrlErr := sendCtrlBreakFn(p.PID)
 	if ctrlErr == nil && grace > 0 {
 		timer := time.NewTimer(grace)
 		select {
@@ -242,31 +269,34 @@ func (p *Process) Stop(grace time.Duration) ExitResult {
 		}
 	}
 
-	// Hard kill the entire Job Object tree.
+	// Hard kill the entire Job Object tree. job.terminate is strictly
+	// serialized with job.close via jobObject's internal mutex.
 	p.mu.Lock()
 	job := p.job
-	closed := p.closed
 	p.mu.Unlock()
-	if !closed && job != nil {
+	if job != nil {
 		_ = job.terminate(1)
 	}
 
-	// Wait for waitLoop to reap the handle and close the job.
+	// Wait for waitLoop to reap the handle and close the job. Never close
+	// p.proc here because waitLoop may still be blocked in WaitForSingleObject.
+	waitTimeout := p.stopWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultStopWaitTimeout
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
 	select {
 	case res := <-p.done:
 		return res
-	case <-time.After(3 * time.Second):
-		p.mu.Lock()
-		if !p.closed {
-			p.closed = true
-			if p.proc != 0 {
-				_ = syscall.CloseHandle(p.proc)
-				p.proc = 0
-			}
-			p.job.close()
+	case <-timer.C:
+		return ExitResult{
+			ExitCode: 1,
+			Duration: time.Since(p.started),
+			Killed:   true,
+			Err:      fmt.Errorf("%w (pid %d)", ErrStopTimeout, p.PID),
 		}
-		p.mu.Unlock()
-		return ExitResult{ExitCode: 1, Duration: time.Since(p.started), Killed: true}
 	}
 }
 
