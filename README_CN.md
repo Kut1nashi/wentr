@@ -1,5 +1,11 @@
 # wentr
 
+[![CI](https://github.com/Kut1nashi/wentr/actions/workflows/ci.yml/badge.svg)](https://github.com/Kut1nashi/wentr/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20amd64%20%7C%20arm64-0078D4?logo=windows)](https://github.com/Kut1nashi/wentr)
+[![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](#构建与安装)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English](README.md) | **简体中文**
 
 **经典Unix管道文件监听执行器[`eradman/entr`](https://github.com/eradman/entr)的原生Windows重写与现代增强版**——基于Win32`ReadDirectoryChangesW`异步I/O与Windows Job Object进程树托管，零外部依赖。

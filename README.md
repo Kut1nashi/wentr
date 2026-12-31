@@ -1,5 +1,11 @@
 # wentr
 
+[![CI](https://github.com/Kut1nashi/wentr/actions/workflows/ci.yml/badge.svg)](https://github.com/Kut1nashi/wentr/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20amd64%20%7C%20arm64-0078D4?logo=windows)](https://github.com/Kut1nashi/wentr)
+[![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](#installation)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **English** | [简体中文](README_CN.md)
 
 **A native Windows rewrite and modern enhancement of [`eradman/entr`](https://github.com/eradman/entr)** — run arbitrary commands when files change, powered directly by Win32 `ReadDirectoryChangesW` Overlapped I/O and Windows Job Objects.
